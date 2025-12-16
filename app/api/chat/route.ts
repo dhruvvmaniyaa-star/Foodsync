@@ -3,6 +3,16 @@ import { GoogleGenerativeAI } from "@google/generative-ai"
 
 export const runtime = "nodejs"
 
+const isModelNotFoundError = (msg: string) => {
+  // Different environments / SDK versions format this differently.
+  return (
+    /\b404\b/.test(msg) ||
+    /not\s*found/i.test(msg) ||
+    /model.*not\s*found/i.test(msg) ||
+    /models\/.+?:generateContent/i.test(msg)
+  )
+}
+
 type ApiMessage = {
   role: "user" | "model"
   content: string
@@ -47,27 +57,53 @@ export async function POST(req: Request) {
 
     const genAI = new GoogleGenerativeAI(apiKey)
 
-    // NOTE: Some older models (e.g. gemini-1.5-flash) may return 404 for new projects.
-    // gemini-2.0-flash is a commonly available default.
-    const modelName = (process.env.GEMINI_MODEL || "gemini-2.0-flash").trim()
-
-    const model = genAI.getGenerativeModel({
-      model: modelName,
-      systemInstruction: SYSTEM_INSTRUCTION,
-    })
+    // Model selection:
+    // - You can override via GEMINI_MODEL in .env.local.
+    // - If the requested model isn't available, we retry once with a fallback model.
+    // IMPORTANT: There is no "free API key" vs "paid model" at request-time.
+    // Cost is determined by your account tier/quotas. These defaults are models that have a Free Tier listed.
+    const requestedModel = (process.env.GEMINI_MODEL || "gemini-2.0-flash-lite").trim()
+    const fallbackModel = (process.env.GEMINI_FALLBACK_MODEL || "gemini-2.5-flash-lite").trim()
 
     const history = messages.slice(0, -1).map((m) => ({
       role: m.role,
       parts: [{ text: m.content }],
     }))
 
-    const chat = model.startChat({ history })
-    const result = await chat.sendMessage(last.content)
-    const reply = result.response.text()
+    const sendWithModel = async (modelName: string) => {
+      const model = genAI.getGenerativeModel({
+        model: modelName,
+        systemInstruction: SYSTEM_INSTRUCTION,
+      })
+
+      const chat = model.startChat({ history })
+      const result = await chat.sendMessage(last.content)
+      return result.response.text()
+    }
+
+    let reply: string
+    try {
+      reply = await sendWithModel(requestedModel)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      if (fallbackModel && fallbackModel !== requestedModel && isModelNotFoundError(msg)) {
+        reply = await sendWithModel(fallbackModel)
+      } else {
+        throw e
+      }
+    }
 
     return NextResponse.json({ reply })
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown error"
-    return NextResponse.json({ error: message }, { status: 500 })
+    const raw = err instanceof Error ? err.message : "Unknown error"
+
+    // If Google flags a key as leaked, it will return 403 for *all* models.
+    // Provide a clearer action item.
+    const message = /reported as leaked/i.test(raw)
+      ? "Your Gemini API key has been blocked (reported as leaked). Create a new key in Google AI Studio, update .env.local, then restart `npm run dev`."
+      : raw
+
+    const status = /\[403 Forbidden\]/i.test(raw) ? 401 : 500
+    return NextResponse.json({ error: message }, { status })
   }
 }
